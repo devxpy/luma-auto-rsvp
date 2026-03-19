@@ -1,5 +1,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const DEFAULT_NEARBY_LATITUDE = 37.77493;
+const DEFAULT_NEARBY_LONGITUDE = -122.41942;
 
 async function fetchHtml(pagePath = '/sf') {
   const response = await fetch(`https://luma.com${pagePath}`);
@@ -29,6 +33,41 @@ function getEventApiIdsFromHtml(html) {
 function getCalendarApiIdsFromHtml(html) {
   const matches = html.match(/cal-[A-Za-z0-9]+/g) || [];
   return [...new Set(matches)];
+}
+
+function getClientVersionFromHtml(html) {
+  const baggageMatch = html.match(/sentry-release=([a-f0-9]{20,64})/i);
+  if (baggageMatch) {
+    return baggageMatch[1];
+  }
+
+  const releaseMetaMatch = html.match(/"release":"([a-f0-9]{20,64})"/i);
+  if (releaseMetaMatch) {
+    return releaseMetaMatch[1];
+  }
+
+  return '';
+}
+
+function fetchJsonWithCurl(url, headers) {
+  const args = ['-sS', url];
+  for (const [key, value] of Object.entries(headers)) {
+    if (value) {
+      args.push('-H', `${key}: ${value}`);
+    }
+  }
+
+  const result = spawnSync('curl', args, {
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+
+  if (result.status !== 0) {
+    const stderr = (result.stderr || '').trim();
+    throw new Error(`curl failed for ${url}: ${stderr || `exit ${result.status}`}`);
+  }
+
+  return JSON.parse(result.stdout);
 }
 
 async function getDiscoverPlaceApiId(pagePath = '/sf') {
@@ -77,16 +116,82 @@ async function getAllEvents(discoverPlaceApiId, paginationLimit = 25) {
   }
 }
 
+async function getNearbyEventsBySlug({
+  slug,
+  latitude,
+  longitude,
+  clientVersion = '',
+  pagePath = '/sf',
+  paginationLimit = 10,
+}) {
+  const entries = [];
+  let cursor = null;
+  const webUrl = `https://luma.com${pagePath}`;
+
+  while (true) {
+    const url = new URL('https://api2.luma.com/discover/get-paginated-events');
+    url.searchParams.set('slug', slug);
+    url.searchParams.set('latitude', String(latitude));
+    url.searchParams.set('longitude', String(longitude));
+    url.searchParams.set('pagination_limit', String(paginationLimit));
+    if (cursor) {
+      url.searchParams.set('pagination_cursor', cursor);
+    }
+
+    const headers = {
+      accept: 'application/json, text/plain, */*',
+      referer: webUrl,
+      origin: 'https://luma.com',
+      'accept-language': 'en',
+      'x-luma-client-type': 'luma-web',
+      'x-luma-client-version': clientVersion,
+      'x-luma-web-url': webUrl,
+      'user-agent':
+        process.env.LUMA_USER_AGENT ||
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
+    };
+
+    const response = await fetch(url, {
+      headers,
+    });
+
+    if (response.status === 403) {
+      const data = fetchJsonWithCurl(url.toString(), headers);
+      entries.push(...(data.entries || []));
+
+      if (!data.has_more || !data.next_cursor) {
+        return entries;
+      }
+
+      cursor = data.next_cursor;
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new Error(`Failed to fetch nearby events for slug ${slug}: ${response.status} ${response.statusText}`);
+    }
+
+    const data = await response.json();
+    entries.push(...(data.entries || []));
+
+    if (!data.has_more || !data.next_cursor) {
+      return entries;
+    }
+
+    cursor = data.next_cursor;
+  }
+}
+
 async function getEventByApiId(eventApiId, referer = 'https://luma.com/') {
   const url = new URL('https://api2.luma.com/event/get');
   url.searchParams.set('event_api_id', eventApiId);
 
   const response = await fetch(url, {
-    headers: {
-      accept: 'application/json, text/plain, */*',
-      referer,
-    },
-  });
+      headers: {
+        accept: 'application/json, text/plain, */*',
+        referer,
+      },
+    });
 
   if (!response.ok) {
     throw new Error(`Failed to fetch event ${eventApiId}: ${response.status} ${response.statusText}`);
@@ -135,7 +240,37 @@ async function getCalendarEntries(calendarApiId, pagePath = '/sf', paginationLim
   return entries;
 }
 
-async function getEventsFromListPage(pagePath = '/sf') {
+async function getEventsFromListPage(pagePath = '/sf', options = {}) {
+  if (options.nearby) {
+    const html = await fetchHtml(pagePath);
+    const slug = options.slug || pagePath.replace(/^\/+/, '').split(/[/?#]/)[0];
+    if (!slug) {
+      throw new Error(`Unable to infer slug from page path "${pagePath}" for nearby mode`);
+    }
+
+    const latitude = Number.isFinite(options.latitude) ? options.latitude : DEFAULT_NEARBY_LATITUDE;
+    const longitude = Number.isFinite(options.longitude) ? options.longitude : DEFAULT_NEARBY_LONGITUDE;
+    const clientVersion = process.env.LUMA_CLIENT_VERSION || getClientVersionFromHtml(html);
+    const entries = await getNearbyEventsBySlug({
+      slug,
+      latitude,
+      longitude,
+      clientVersion,
+      pagePath,
+    });
+    return {
+      mode: 'discover-nearby',
+      discoverPlaceApiId: null,
+      calendarApiIds: [],
+      nearby: {
+        slug,
+        latitude,
+        longitude,
+      },
+      entries,
+    };
+  }
+
   const html = await fetchHtml(pagePath);
   const calendarApiIds = getCalendarApiIdsFromHtml(html);
   if (calendarApiIds.length > 0) {
@@ -207,14 +342,63 @@ async function getEventsFromListPage(pagePath = '/sf') {
     mode: 'event-id-fallback',
     discoverPlaceApiId: null,
     calendarApiIds: [],
+    nearby: null,
     eventApiIds,
     entries,
   };
 }
 
+function parseArgs(argv) {
+  let pagePath = '/sf';
+  let nearby = false;
+  let latitude;
+  let longitude;
+  let slug;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--') && pagePath === '/sf') {
+      pagePath = arg;
+      continue;
+    }
+
+    if (arg === '--nearby') {
+      nearby = true;
+      continue;
+    }
+
+    if (arg === '--latitude') {
+      latitude = Number(argv[i + 1]);
+      i += 1;
+      continue;
+    }
+
+    if (arg === '--longitude') {
+      longitude = Number(argv[i + 1]);
+      i += 1;
+      continue;
+    }
+
+    if (arg === '--slug') {
+      slug = argv[i + 1];
+      i += 1;
+    }
+  }
+
+  return {
+    pagePath,
+    options: {
+      nearby,
+      latitude,
+      longitude,
+      slug,
+    },
+  };
+}
+
 async function main() {
-  const pagePath = process.argv[2] || '/sf';
-  const result = await getEventsFromListPage(pagePath);
+  const { pagePath, options } = parseArgs(process.argv.slice(2));
+  const result = await getEventsFromListPage(pagePath, options);
   const entries = result.entries;
   const outputPath = path.resolve(process.cwd(), 'events-list.json');
   const payload = {
@@ -222,6 +406,7 @@ async function main() {
     mode: result.mode,
     discoverPlaceApiId: result.discoverPlaceApiId,
     calendarApiIds: Array.isArray(result.calendarApiIds) ? result.calendarApiIds : null,
+    nearby: result.nearby || null,
     extractedEventApiIdCount: Array.isArray(result.eventApiIds) ? result.eventApiIds.length : null,
     count: entries.length,
     entries,
