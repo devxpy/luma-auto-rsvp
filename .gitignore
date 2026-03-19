@@ -1,0 +1,12 @@
+node_modules/
+.claude/
+
+.env
+profile.md
+events-list.json
+.luma-browser-profile/
+/tmp/
+*.log
+*-form.json
+*-payload.json
+*-submit.json
