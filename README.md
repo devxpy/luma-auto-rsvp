@@ -53,16 +53,25 @@ If `LUMA_PROFILE_PATH` is not set, `luma-rsvp-openai.js` defaults to `./profile.
 
 - `luma-list-events.js`
   - Input: page path (for example, `/genai-sf`)
+  - Optional flags:
+    - `--nearby` to use slug+geo nearby discovery feed
+    - `--slug <slug>` to override slug inferred from page path
+    - `--latitude <lat>` and `--longitude <lng>` to override default coordinates
   - Output: `events-list.json`
   - Resolution order:
     1. `calendar/get-items` when `cal-*` IDs are present
     2. `discover/get-paginated-events` when `discplace-*` is present
     3. fallback `evt-*` extraction + `event/get`
+  - Nearby mode:
+    - Uses `discover/get-paginated-events` with page slug + coordinates
+    - Includes `nearby` metadata in `events-list.json`
+    - Falls back to `curl` on transient `403` responses from fetch
 
 - `luma-rsvp-openai.js`
   - Input: event ID (`evt-...` or suffix) and optional output prefix
   - Uses `https://luma.com/e/<event_suffix>`
   - Fetches `event/get`, builds payload with OpenAI, sanitizes payload, submits via `event/register`
+  - Uses full `profile.md` markdown as source context for answer generation
   - Skips paid events
   - Writes:
     - `<output_prefix>-form.json`
@@ -82,6 +91,19 @@ If `LUMA_PROFILE_PATH` is not set, `luma-rsvp-openai.js` defaults to `./profile.
 ```bash
 node luma-list-events.js /Big-Brain-SF
 jq '{pagePath,mode,count}' events-list.json
+```
+
+### List events using nearby mode
+
+```bash
+node luma-list-events.js /ai --nearby
+jq '{pagePath,mode,nearby,count}' events-list.json
+```
+
+With explicit coordinates:
+
+```bash
+node luma-list-events.js /ai --nearby --latitude 37.77493 --longitude -122.41942
 ```
 
 ### RSVP to a single event
@@ -111,12 +133,8 @@ done
 - Disabled registrations can return `400` (`Registration for this event has been disabled.`).
 - The script does not bring the browser tab to front by default.
   Set `LUMA_BRING_TO_FRONT=1` only if you explicitly want focus-stealing behavior.
-
-## Output Inspection
-
-```bash
-jq '{ok,status,statusText,body:{status,approval_status,ticket_key,rsvp_api_id,message,code}}' /tmp/my-run-submit.json
-```
+- `agree-check` marketing/newsletter consent answers are normalized to `false` unless explicitly required otherwise.
+- `company`-type responses are normalized to `{company, job_title}`.
 
 ## Privacy and Responsible Use
 
